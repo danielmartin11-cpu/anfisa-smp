@@ -2241,9 +2241,11 @@ h2 {
 (() => {
   "use strict";
 
-  const IP = "anfisa.proximamp.com:26337";
-  const API = "https://api.mcsrvstat.us/3/" + IP;
+  const HOST = "anfisa.proximamp.com";
+  const PORT = "26337";
+  const IP = HOST + ":" + PORT;
   const POLL_MS = 60000;
+  const REQUEST_TIMEOUT = 8000;
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -2480,28 +2482,37 @@ h2 {
     }
   }
 
-  function cleanMotd(data) {
-    const lines = data?.motd?.clean;
-    if (Array.isArray(lines) && lines.length) {
-      const text = lines
-        .map((line) => String(line).replace(/§./g, "").trimEnd())
-        .join("\n")
-        .trim();
-      if (text) return text;
+  function flattenMotd(value) {
+    if (!value) return "";
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map(flattenMotd).join("\n");
+    if (typeof value === "object") {
+      const base = typeof value.text === "string" ? value.text : "";
+      const extra = Array.isArray(value.extra) ? value.extra.map(flattenMotd).join("") : "";
+      return base + extra;
     }
-    return "Добро пожаловать на ANFISA SMP.";
+    return "";
+  }
+
+  function cleanMotd(raw) {
+    const text = flattenMotd(raw)
+      .split("\n")
+      .map((line) => line.replace(/§./g, "").trimEnd())
+      .join("\n")
+      .trim();
+    return text || "Добро пожаловать на ANFISA SMP.";
   }
 
   function renderOnline(data) {
-    const online = Number(data.players?.online) || 0;
-    const max = Number(data.players?.max) || 0;
+    const online = Math.max(0, Number(data.players) || 0);
+    const max = Math.max(0, Number(data.max) || 0);
 
     setPill("is-online", "Онлайн");
     setText(els.online, online);
     setText(els.max, max > 0 ? max : "∞");
     setBar(online, max);
     setText(els.version, data.version || "1.21+");
-    setText(els.motd, cleanMotd(data));
+    setText(els.motd, cleanMotd(data.motd));
 
     if (els.icon && typeof data.icon === "string" && data.icon.startsWith("data:image")) {
       els.icon.style.backgroundImage = 'url("' + data.icon + '")';
@@ -2531,29 +2542,83 @@ h2 {
     els.updated.textContent = "обновлено в " + time;
   }
 
+  /* Несколько независимых API: если один недоступен (провайдер, QUIC,
+     блокировщик), статус берётся у следующего. Побеждает самый быстрый. */
+  const providers = [
+    {
+      url: "https://api.mcsrvstat.us/3/" + IP,
+      parse(data) {
+        if (!data || typeof data.online !== "boolean") throw new Error("bad payload");
+        return {
+          online: data.online,
+          players: data.players?.online,
+          max: data.players?.max,
+          version: data.version,
+          motd: data.motd?.clean,
+          icon: data.icon,
+        };
+      },
+    },
+    {
+      url: "https://api.minetools.eu/ping/" + HOST + "/" + PORT,
+      parse(data) {
+        if (!data || !data.players || typeof data.players.online !== "number") {
+          throw new Error("bad payload");
+        }
+        return {
+          online: true,
+          players: data.players.online,
+          max: data.players.max,
+          version: data.version?.name || data.version?.name_clean || "",
+          motd: data.description,
+          icon: data.favicon,
+        };
+      },
+    },
+    {
+      url: "https://api.mcstatus.io/v2/status/java/" + IP,
+      parse(data) {
+        if (!data || typeof data.online !== "boolean") throw new Error("bad payload");
+        return {
+          online: data.online,
+          players: data.players?.online,
+          max: data.players?.max,
+          version: data.version?.name_clean || data.version?.name || "",
+          motd: data.motd?.clean,
+          icon: data.icon,
+        };
+      },
+    },
+  ];
+
+  async function fetchProvider(provider) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    try {
+      const res = await fetch(provider.url, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return provider.parse(await res.json());
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   let pollTimer = null;
-  let inFlight = null;
+  let inFlight = false;
 
   async function loadStatus() {
     if (inFlight) return;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 9000);
-    inFlight = controller;
+    inFlight = true;
 
     try {
-      const res = await fetch(API, { signal: controller.signal, cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-
-      const data = await res.json();
-
-      if (data && data.online) {
+      const data = await Promise.any(providers.map(fetchProvider));
+      if (data.online) {
         renderOnline(data);
       } else {
         renderOffline(data);
       }
     } catch (_) {
-      if (els.status && els.pill?.classList.contains("is-loading")) {
+      if (els.pill?.classList.contains("is-loading")) {
         setPill("is-offline", "Нет данных");
         setText(
           els.motd,
@@ -2564,8 +2629,7 @@ h2 {
       }
       /* при повторных ошибках оставляем последний известный статус */
     } finally {
-      clearTimeout(timeout);
-      inFlight = null;
+      inFlight = false;
       stamp();
     }
   }
