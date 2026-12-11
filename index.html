@@ -1968,7 +1968,7 @@ section[id] {
       <div class="header__right">
         <div class="online is-loading" id="onlineBlock" aria-label="Игроки онлайн">
           <div class="online__top">
-            <span class="online__label"><i class="online__dot" aria-hidden="true"></i>Онлайн</span>
+            <span class="online__label"><i class="online__dot" aria-hidden="true"></i><span id="onlineLabel">Онлайн</span></span>
             <b><span id="onlineNow">—</span><span class="online__sep">/</span><span id="onlineMax">—</span></b>
           </div>
           <div class="online__bar"><i id="onlineBar"></i></div>
@@ -2665,6 +2665,7 @@ section[id] {
     now: $("#onlineNow"),
     max: $("#onlineMax"),
     bar: $("#onlineBar"),
+    label: $("#onlineLabel"),
     heroPill: $("#heroStatusPill"),
     heroStatus: $("#heroStatus"),
     version: $("#versionText"),
@@ -2700,6 +2701,7 @@ section[id] {
       els.block.classList.add(state);
     }
     setText(els.heroStatus, label);
+    setText(els.label, label);
   }
 
   function setBar(online, max) {
