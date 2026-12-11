@@ -686,6 +686,23 @@ section[id] {
   color: var(--accent-2);
 }
 
+.banner__note--time {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.banner__note--time svg {
+  width: 13px;
+  height: 13px;
+  color: var(--muted-2);
+}
+
+.banner__note[hidden] {
+  display: none;
+}
+
 /* perks column */
 
 .banner__perks {
@@ -2042,6 +2059,13 @@ section[id] {
                 </svg>
                 Покупка донатов скоро
               </span>
+              <span class="banner__note banner__note--time" id="statusUpdated" hidden>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <circle cx="12" cy="12" r="8.6" />
+                  <path d="M12 7.4V12l3.1 2" />
+                </svg>
+                <span id="statusUpdatedText">обновлено</span>
+              </span>
             </div>
           </div>
 
@@ -2502,8 +2526,8 @@ section[id] {
   const HOST = "anfisa.proximamp.com";
   const PORT = "26337";
   const IP = HOST + ":" + PORT;
-  const POLL_MS = 60000;
-  const REQUEST_TIMEOUT = 8000;
+  const POLL_MS = 30000;
+  const REQUEST_TIMEOUT = 7000;
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -2671,24 +2695,58 @@ section[id] {
     version: $("#versionText"),
   };
 
-  function flattenMotd(value) {
-    if (!value) return "";
-    if (typeof value === "string") return value;
-    if (Array.isArray(value)) return value.map(flattenMotd).join("\n");
-    if (typeof value === "object") {
-      const base = typeof value.text === "string" ? value.text : "";
-      const extra = Array.isArray(value.extra) ? value.extra.map(flattenMotd).join("") : "";
-      return base + extra;
+  /* ---------------------------------------------------------
+     Последний известный статус (чтобы счётчик не «прыгал» в
+     прочерки, пока идёт запрос, и показывал max/версию в оффлайне)
+     --------------------------------------------------------- */
+
+  const CACHE_KEY = "rawer.status.v3";
+  const CACHE_TTL = 6 * 60 * 60 * 1000;
+  const CACHE_FRESH = 15 * 60 * 1000;
+  const DEFAULT_MAX = 20;
+
+  let lastKnown = loadCache();
+
+  function loadCache() {
+    try {
+      const raw = localStorage.getItem(CACHE_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || typeof data.at !== "number") return null;
+      if (Date.now() - data.at > CACHE_TTL) return null;
+      return data;
+    } catch (_) {
+      return null;
     }
-    return "";
   }
 
-  function cleanMotd(raw) {
-    return flattenMotd(raw)
-      .split("\n")
-      .map((line) => line.replace(/§./g, "").trimEnd())
-      .join("\n")
-      .trim();
+  function saveCache(data) {
+    lastKnown = {
+      players: Math.max(0, Number(data.players) || 0),
+      max: Math.max(0, Number(data.max) || 0),
+      version: data.version || "",
+      at: Date.now(),
+    };
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify(lastKnown));
+    } catch (_) {
+      /* приватный режим или переполненное хранилище — не критично */
+    }
+  }
+
+  function updateStamp() {
+    const time = new Date().toLocaleTimeString("ru-RU", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    const title = "Статус обновлён в " + time;
+    if (els.block) els.block.title = title;
+    if (els.heroPill) els.heroPill.title = title;
+
+    const stamp = $("#statusUpdated");
+    const stampText = $("#statusUpdatedText");
+    if (stampText) stampText.textContent = "обновлено в " + time;
+    if (stamp) stamp.hidden = false;
   }
 
   function setPill(state, label) {
@@ -2713,21 +2771,28 @@ section[id] {
   function renderOnline(data) {
     const online = Math.max(0, Number(data.players) || 0);
     const max = Math.max(0, Number(data.max) || 0);
+    const version = (data.version || "").replace(/^paper\s+/i, "").trim();
 
     setPill("is-online", "Онлайн");
     setText(els.now, online);
     setText(els.max, max > 0 ? max : "∞");
     setBar(online, max);
-
-    const version = (data.version || "").replace(/^paper\s+/i, "").trim();
     if (version) setText(els.version, version);
+
+    updateStamp();
+    saveCache({ players: online, max, version: version || lastKnown?.version });
   }
 
   function renderOffline() {
+    const max = Number(lastKnown?.max) || DEFAULT_MAX;
+
     setPill("is-offline", "Оффлайн");
     setText(els.now, 0);
-    setText(els.max, "—");
-    setBar(0, 0);
+    setText(els.max, max);
+    setBar(0, max);
+    if (lastKnown?.version) setText(els.version, lastKnown.version);
+
+    updateStamp();
   }
 
   /* Несколько независимых API: побеждает тот, кто ответит первым.
@@ -2791,17 +2856,27 @@ section[id] {
   let pollTimer = null;
   let inFlight = false;
   let statusTimer = null;
+  let retryTimer = null;
+  let retryCount = 0;
 
-  const STATUS_DEADLINE = 9500;
+  const STATUS_DEADLINE = 11000;
 
   function noData() {
     /* если уже есть известный статус — не сбрасываем его */
     if (els.heroPill?.classList.contains("is-loading")) {
       setPill("is-offline", "Нет данных");
       setText(els.now, "—");
-      setText(els.max, "—");
+      setText(els.max, lastKnown?.max > 0 ? lastKnown.max : DEFAULT_MAX);
       setBar(0, 0);
     }
+    updateStamp();
+  }
+
+  function scheduleRetry() {
+    if (retryCount >= 2) return;
+    retryCount += 1;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(loadStatus, 5000);
   }
 
   function loadStatus() {
@@ -2812,12 +2887,17 @@ section[id] {
     let offlineSeen = false;
     let done = 0;
 
-    const complete = (fn) => {
+    const complete = (fn, retry) => {
       if (settled) return;
       settled = true;
       inFlight = false;
       clearTimeout(statusTimer);
       statusTimer = null;
+      if (retry) {
+        scheduleRetry();
+      } else {
+        retryCount = 0;
+      }
       if (fn) fn();
     };
 
@@ -2837,13 +2917,13 @@ section[id] {
           done += 1;
           if (settled) return;
           if (done === providers.length) {
-            complete(offlineSeen ? renderOffline : noData);
+            complete(offlineSeen ? renderOffline : noData, !offlineSeen);
           }
         });
     });
 
     statusTimer = setTimeout(() => {
-      complete(offlineSeen ? renderOffline : noData);
+      complete(offlineSeen ? renderOffline : noData, !offlineSeen);
     }, STATUS_DEADLINE);
   }
 
@@ -2864,6 +2944,19 @@ section[id] {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) loadStatus();
   });
+
+  /* при загрузке сразу показываем последние известные цифры,
+     чтобы не мигали прочерки; если кэш старый — только max */
+  if (lastKnown) {
+    if (Date.now() - lastKnown.at < CACHE_FRESH) {
+      setText(els.now, lastKnown.players);
+      setBar(lastKnown.players, lastKnown.max);
+    }
+    setText(els.max, lastKnown.max > 0 ? lastKnown.max : DEFAULT_MAX);
+    if (lastKnown.version) setText(els.version, lastKnown.version);
+  } else {
+    setText(els.max, DEFAULT_MAX);
+  }
 
   loadStatus();
   startPolling();
